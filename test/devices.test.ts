@@ -799,6 +799,47 @@ describe('Smoke detector configuration', () => {
   });
 });
 
+describe('Alarm sound logging', () => {
+
+  beforeEach(() => {
+
+    enabledFeatures = new Set(['Device']);
+  });
+
+  const logged = (nvr: ReturnType<typeof makeNvr>, text: string): number =>
+    vi.mocked(nvr.platform.log.info).mock.calls.filter(([message]) => String(message).includes(text)).length;
+
+  it('does not report an alarm ending on the first update of a sensor', () => {
+
+    const nvr = makeNvr();
+    const sensor = new ProtectSensor(nvr, makeSensorConfig() as never, makeAccessory('Front Door'));
+
+    nvr.events.emit('updateEvent.sensor-id', { header: {}, payload: {} });
+
+    expect(logged(nvr, 'Alarm no longer detected.')).toBe(0);
+
+    sensor.ufp = { ...sensor.ufp, alarmTriggeredAt: 1 };
+    nvr.events.emit('updateEvent.sensor-id', { header: {}, payload: { alarmTriggeredAt: 1 } });
+
+    expect(logged(nvr, 'Alarm detected.')).toBe(1);
+
+    sensor.ufp = { ...sensor.ufp, alarmTriggeredAt: null };
+    nvr.events.emit('updateEvent.sensor-id', { header: {}, payload: { alarmTriggeredAt: null } });
+
+    expect(logged(nvr, 'Alarm no longer detected.')).toBe(1);
+  });
+
+  it('reports an alarm that is already sounding on the first update of a sensor', () => {
+
+    const nvr = makeNvr();
+
+    new ProtectSensor(nvr, { ...makeSensorConfig(), alarmTriggeredAt: 1 } as never, makeAccessory('Front Door'));
+    nvr.events.emit('updateEvent.sensor-id', { header: {}, payload: {} });
+
+    expect(logged(nvr, 'Alarm detected.')).toBe(1);
+  });
+});
+
 describe('ProtectDoorbell delegates', () => {
 
   beforeEach(() => {

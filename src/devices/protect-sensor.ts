@@ -581,12 +581,22 @@ export class ProtectSensor extends ProtectDevice {
 
     const value = this.alarmDetected;
 
-    if(value !== this.lastAlarm) {
+    if(value === this.lastAlarm) {
 
-      this.lastAlarm = value;
-
-      this.log.info('Alarm %sdetected.', value ? '' : 'no longer ');
+      return;
     }
+
+    const isFirstReading = this.lastAlarm === undefined;
+
+    this.lastAlarm = value;
+
+    // On our first reading, we only inform the user if an alarm is already sounding. Otherwise every sensor would report an alarm ending that never started.
+    if(isFirstReading && !value) {
+
+      return;
+    }
+
+    this.log.info('Alarm %sdetected.', value ? '' : 'no longer ');
   }
 
   // Get the current ambient light information.
