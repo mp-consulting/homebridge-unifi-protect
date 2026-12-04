@@ -307,7 +307,8 @@ export class ProtectSensor extends ProtectDevice {
     return this.configureSimpleSensor({
 
       characteristic: this.hap.Characteristic.ContactSensorState,
-      isEnabled: this.ufp.alarmSettings.isEnabled,
+      // A smoke detector raises its own alarms through its smoke and carbon monoxide sensors, so listening for alarm sounds would only duplicate them.
+      isEnabled: this.ufp.alarmSettings.isEnabled && !smokeDetectorHardware(this.ufp),
       label: 'alarm sound contact sensor',
       mqtt: 'alarm',
       mqttValue: () => this.alarmDetected.toString(),
@@ -417,7 +418,6 @@ export class ProtectSensor extends ProtectDevice {
   // HomeKit equivalent, and they are critical alerts in HomeKit.
   private configureSmokeDetector(): string[] {
 
-    const alarmTypes = this.smokeAlarmTypes;
     const enabled: string[] = [];
     const status = this.ufp.smokeStatus;
 
@@ -427,7 +427,7 @@ export class ProtectSensor extends ProtectDevice {
       const serviceType = alarm.serviceType(this.hap);
 
       // Validate whether we should have this service enabled.
-      if(!this.validService(serviceType, smokeAlarmCapable(alarmTypes, alarm.alarmType))) {
+      if(!this.validService(serviceType, this.smokeAlarmEnabled(alarm))) {
 
         // Without a service, there's no state to track. Should the sensor return, we start again from its first reading.
         delete this.lastSmoke[alarm.alarmType];
@@ -632,18 +632,32 @@ export class ProtectSensor extends ProtectDevice {
     return value;
   }
 
-  // Get the alarm types that this sensor's smoke detector hardware advertises. A sensor that isn't a smoke detector advertises none, whatever the controller
-  // says: a sensor that only listens for the sound of alarms advertises the same alarm types that a detector does.
-  private get smokeAlarmTypes(): readonly string[] {
+  // Decide whether one of the sensors of a smoke detector should exist. A sensor that isn't a smoke detector has none, whatever the controller says: a sensor
+  // that only listens for the sound of alarms advertises the same alarm types that a detector does. When the controller doesn't tell us which alarm types the
+  // detector advertises, we keep whatever services we already have rather than removing them: recreating a service loses the user's HomeKit settings and
+  // automations for it.
+  private smokeAlarmEnabled(alarm: SmokeAlarmDefinition): boolean {
 
-    return smokeDetectorHardware(this.ufp) ? (this.ufp.featureFlags?.alarmTypes ?? []) : [];
+    if(!smokeDetectorHardware(this.ufp)) {
+
+      return false;
+    }
+
+    const alarmTypes = this.ufp.featureFlags?.alarmTypes;
+
+    if(alarmTypes === undefined) {
+
+      return !!this.accessory.getService(alarm.serviceType(this.hap));
+    }
+
+    return smokeAlarmCapable(alarmTypes, alarm.alarmType);
   }
 
   // Get the current alarm state for one of the sensors of a smoke detector. When the detector isn't reporting its status, we answer with the state that HomeKit
   // already has rather than an all-clear that the detector never sent. That includes the state restored from the accessory cache after a restart.
   private smokeAlarmState(alarm: SmokeAlarmDefinition): boolean {
 
-    if(!smokeAlarmCapable(this.smokeAlarmTypes, alarm.alarmType)) {
+    if(!this.smokeAlarmEnabled(alarm)) {
 
       return false;
     }
@@ -660,7 +674,7 @@ export class ProtectSensor extends ProtectDevice {
   // isn't reporting its status.
   private smokeFaultState(alarm: SmokeAlarmDefinition): boolean {
 
-    if(!smokeAlarmCapable(this.smokeAlarmTypes, alarm.alarmType)) {
+    if(!this.smokeAlarmEnabled(alarm)) {
 
       return false;
     }
@@ -679,7 +693,7 @@ export class ProtectSensor extends ProtectDevice {
 
     const status = this.ufp.smokeStatus;
 
-    if(!status || !SMOKE_ALARMS.some(alarm => smokeAlarmCapable(this.smokeAlarmTypes, alarm.alarmType))) {
+    if(!status || !SMOKE_ALARMS.some(alarm => this.smokeAlarmEnabled(alarm))) {
 
       return null;
     }

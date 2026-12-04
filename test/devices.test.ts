@@ -764,6 +764,39 @@ describe('Smoke detector configuration', () => {
       expect(mqttGet(nvr, topic)).toBeUndefined();
     }
   });
+
+  it('keeps the sensors of a detector when an update stops reporting the alarm types', () => {
+
+    const accessory = makeAccessory('Hallway');
+    const nvr = makeNvr();
+    const sensor = new ProtectSensor(nvr, makeSmokeDetectorConfig() as never, accessory);
+    const smokeService = accessory.getService(hap.Service.SmokeSensor);
+
+    pushUpdate(nvr, sensor, { featureFlags: { button: { channelCount: 1 } } });
+
+    expect(summarize(accessory)).toEqual([ 'Battery||Hallway', 'CarbonMonoxideSensor||Hallway Carbon Monoxide', 'SmokeSensor||Hallway Smoke' ]);
+    expect(accessory.getService(hap.Service.SmokeSensor)).toBe(smokeService);
+
+    // Alarms still reach HomeKit while the alarm types are missing.
+    pushUpdate(nvr, sensor, { smokeStatus: makeSmokeStatus({ smokeAlarm: true }) });
+
+    expect(read(accessory).smoke).toBe(1);
+    expect(mqttGet(nvr, 'smoke')).toBe('true');
+
+    // Once the controller reports the alarm types again, they decide.
+    pushUpdate(nvr, sensor, { featureFlags: { alarmTypes: ['smoke'] } });
+
+    expect(summarize(accessory)).toEqual([ 'Battery||Hallway', 'SmokeSensor||Hallway Smoke' ]);
+  });
+
+  it('adds no alarm sound sensor to a smoke detector', () => {
+
+    const accessory = makeAccessory('Hallway');
+
+    new ProtectSensor(makeNvr(), makeSmokeDetectorConfig({ alarmSettings: { isEnabled: true } }) as never, accessory);
+
+    expect(summarize(accessory)).toEqual([ 'Battery||Hallway', 'CarbonMonoxideSensor||Hallway Carbon Monoxide', 'SmokeSensor||Hallway Smoke' ]);
+  });
 });
 
 describe('ProtectDoorbell delegates', () => {
