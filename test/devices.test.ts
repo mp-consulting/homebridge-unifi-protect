@@ -28,6 +28,7 @@ function makeNvr(): ProtectNvr & { events: EventEmitter; mqttPublished: [string,
     accessories: [] as PlatformAccessory[],
     api: { hap, platformAccessory: makeAccessory, registerPlatformAccessories: vi.fn(), unregisterPlatformAccessories: vi.fn(),
       updatePlatformAccessories: vi.fn() },
+    config: { debugAll: true },
     debug: vi.fn(),
     featureOptions: {
 
@@ -863,6 +864,17 @@ describe('Smoke detector configuration', () => {
 
     expect(rawStatusLogged(nvr)).toHaveLength(3);
     expect(rawStatusLogged(nvr)[2]).toContain('"smokeStatus":null');
+  });
+
+  it('builds no raw status log when debug logging is off', () => {
+
+    const nvr = makeNvr();
+
+    (nvr.platform.config as { debugAll: boolean }).debugAll = false;
+
+    new ProtectSensor(nvr, makeSmokeDetectorConfig() as never, makeAccessory('Hallway'));
+
+    expect(rawStatusLogged(nvr)).toEqual([]);
   });
 
   it('logs no raw status for a sensor that is not a smoke detector', () => {

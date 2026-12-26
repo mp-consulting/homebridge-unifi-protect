@@ -425,10 +425,9 @@ export class ProtectSensor extends ProtectDevice {
   private configureSmokeDetector(): string[] {
 
     const enabled: string[] = [];
-    const isDetector = smokeDetectorHardware(this.ufp);
     const status = this.ufp.smokeStatus ?? null;
 
-    if(isDetector) {
+    if(smokeDetectorHardware(this.ufp)) {
 
       this.logSmokeStatus();
     }
@@ -468,14 +467,22 @@ export class ProtectSensor extends ProtectDevice {
       }
     }
 
-    // If this isn't a smoke detector, we're done.
-    if(!enabled.length) {
+    // Without a smoke or carbon monoxide sensor, there's nothing more to track or report.
+    if(enabled.length) {
+
+      this.trackSmokeDetector(status);
+    } else {
 
       delete this.lastSmokeTesting;
       this.smokeStatusLost = false;
-
-      return enabled;
     }
+
+    return enabled;
+  }
+
+  // Track what a smoke detector reports about itself as a whole, rather than about either of its sensors: whether it is reporting at all, its self-tests, and
+  // its full status.
+  private trackSmokeDetector(status: ProtectSensorSmokeStatus | null): void {
 
     // The detector isn't reporting its status. HomeKit keeps the last alarm state it reported, since that's the safe thing to show, but nobody should mistake
     // that for a detector we can see: each sensor is marked as inactive and faulted until the detector reports again, and we say so once.
@@ -498,7 +505,7 @@ export class ProtectSensor extends ProtectDevice {
         }
       }
 
-      return enabled;
+      return;
     }
 
     if(this.smokeStatusLost) {
@@ -524,8 +531,6 @@ export class ProtectSensor extends ProtectDevice {
 
       this.publish('smokedetector', this.smokeDetectorJson(status));
     }
-
-    return enabled;
   }
 
   // Update one of the sensors of a smoke detector from the status the detector is reporting.
@@ -593,6 +598,12 @@ export class ProtectSensor extends ProtectDevice {
   // a self-test, and in particular how the alarm timestamps behave. A debug log captured during one will tell us: see carbonMonoxideDetected().
   private logSmokeStatus(): void {
 
+    // Don't build what nobody will read.
+    if(!this.nvr.platform.config.debugAll) {
+
+      return;
+    }
+
     const raw = JSON.stringify({ coAlarmTriggeredAt: this.ufp.coAlarmTriggeredAt ?? null, smokeAlarmTriggeredAt: this.ufp.smokeAlarmTriggeredAt ?? null,
       smokeStatus: this.ufp.smokeStatus ?? null });
 
@@ -655,14 +666,14 @@ export class ProtectSensor extends ProtectDevice {
     return this.ufp.alarmTriggeredAt !== null;
   }
 
-  // Whether we have stood down the alarm sound sensor of a smoke detector in favor of its smoke and carbon monoxide sensors.
-  private get alarmSoundSuppressed(): boolean {
+  // Whether this is a smoke detector that has no alarm sound sensor, which is how we leave one whose smoke and carbon monoxide sensors speak for it.
+  private get detectorWithoutAlarmSound(): boolean {
 
     return smokeDetectorHardware(this.ufp) &&
       !this.accessory.getServiceById(this.hap.Service.ContactSensor, ProtectReservedNames.CONTACT_SENSOR_ALARM_SOUND);
   }
 
-  // Whether the accessory has at least one of the sensors of a smoke detector.
+  // Whether the accessory has at least one of the sensors of a smoke detector. This is only meaningful once configureSmokeDetector() has run.
   private get hasSmokeSensor(): boolean {
 
     return SMOKE_ALARMS.some(alarm => !!this.accessory.getService(alarm.serviceType(this.hap)));
@@ -672,7 +683,7 @@ export class ProtectSensor extends ProtectDevice {
   private updateAlarmState(): void {
 
     // Without an alarm sound sensor, there's nothing to report: the smoke and carbon monoxide sensors speak for the detector.
-    if(this.alarmSoundSuppressed) {
+    if(this.detectorWithoutAlarmSound) {
 
       delete this.lastAlarm;
 
@@ -740,7 +751,7 @@ export class ProtectSensor extends ProtectDevice {
   // that only listens for the sound of alarms advertises the same alarm types that a detector does. A smoke detector always has at least one.
   private smokeAlarmEnabled(alarm: SmokeAlarmDefinition): boolean {
 
-    return smokeDetectorHardware(this.ufp) && smokeDetectorAlarmTypes(this.ufp.featureFlags?.alarmTypes).includes(alarm.alarmType);
+    return smokeDetectorAlarmTypes(this.ufp).includes(alarm.alarmType);
   }
 
   // Get the current alarm state for one of the sensors of a smoke detector. When the detector isn't reporting its status, or its status says nothing about
@@ -811,7 +822,7 @@ export class ProtectSensor extends ProtectDevice {
   private configureMqtt(): void {
 
     // A smoke detector without an alarm sound sensor has no alarm sound state to ask for.
-    if(!this.alarmSoundSuppressed) {
+    if(!this.detectorWithoutAlarmSound) {
 
       this.subscribeGet('alarm', 'alarm detected', () => this.alarmDetected.toString());
     }

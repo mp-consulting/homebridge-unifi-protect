@@ -44,19 +44,20 @@ export function smokeDetectorHardware(config: { readonly marketName?: string; re
   return (config.marketName === 'USL Smoke') || (config.type?.startsWith('USL-Smoke-') ?? false);
 }
 
-// Decide whether a sensor advertises a given alarm type.
-export function smokeAlarmCapable(alarmTypes: readonly string[] | undefined, alarmType: SmokeAlarmType): boolean {
+// Decide which alarms a sensor detects. A sensor that isn't smoke detector hardware detects none, whatever it advertises. For a detector, the alarm types the
+// controller advertises decide, as long as they name at least one of ours. When they don't - the controller leaves them out, sends an empty list, or lists
+// only types we don't know - the model decides instead, and the model is a smoke and carbon monoxide detector. A detector must never end up with no alarm
+// sensor at all because of what a controller did not say.
+export function smokeDetectorAlarmTypes(config: { readonly featureFlags?: { readonly alarmTypes?: readonly string[] }; readonly marketName?: string;
+  readonly type?: string; }): SmokeAlarmType[] {
 
-  return alarmTypes?.includes(alarmType) ?? false;
-}
+  if(!smokeDetectorHardware(config)) {
 
-// Decide which alarms a smoke detector detects. The alarm types the controller advertises for it decide, as long as they name at least one of ours. When they
-// don't - the controller leaves them out, sends an empty list, or lists only types we don't know - the model decides instead, and the model is a smoke and
-// carbon monoxide detector. A detector must never end up with no alarm sensor at all because of what a controller did not say.
-export function smokeDetectorAlarmTypes(alarmTypes: readonly string[] | undefined): SmokeAlarmType[] {
+    return [];
+  }
 
   const all = Object.values(SMOKE_ALARM_TYPES);
-  const advertised = all.filter(alarmType => smokeAlarmCapable(alarmTypes, alarmType));
+  const advertised = all.filter(alarmType => config.featureFlags?.alarmTypes?.includes(alarmType));
 
   return advertised.length ? advertised : all;
 }
@@ -73,7 +74,8 @@ function alarmReading(value: unknown): boolean | undefined {
 // OPEN QUESTION: we have yet to capture what a detector sends during a real alarm, as opposed to a self-test. We read the coAlarm and smokeAlarm flags alone
 // and do not consult the coAlarmTriggeredAt and smokeAlarmTriggeredAt timestamps, because we don't know how they behave: whether they are set before, with, or
 // instead of the flags, or when they clear. The sensor logs the raw status block and both timestamps at debug level whenever they change so that a capture of a
-// real alarm can settle this. Should the timestamps turn out to matter, this is the one place to teach.
+// real alarm can settle this. Should the timestamps turn out to matter, this function and smokeDetected() are where to teach it: both would need the timestamps
+// passed in, since they live on the sensor rather than in the status block.
 export function carbonMonoxideDetected(status: ProtectSensorSmokeStatus): boolean | undefined {
 
   return alarmReading(status.coAlarm);

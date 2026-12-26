@@ -5,8 +5,8 @@
  * Covers which sensors are smoke detector hardware, which alarms a detector detects, when an alarm is sounding, and which faults stand against which HomeKit
  * service.
  */
-import { SMOKE_ALARM_TYPES, carbonMonoxideDetected, carbonMonoxideFaultReasons, smokeAlarmCapable, smokeDetected, smokeDetectorAlarmTypes,
-  smokeDetectorHardware, smokeFaultReasons } from '../src/devices/protect-sensor-smoke.js';
+import { carbonMonoxideDetected, carbonMonoxideFaultReasons, smokeDetected, smokeDetectorAlarmTypes, smokeDetectorHardware,
+  smokeFaultReasons } from '../src/devices/protect-sensor-smoke.js';
 import { describe, expect, it } from 'vitest';
 import type { ProtectSensorSmokeStatus } from '../src/unifi/index.js';
 
@@ -35,41 +35,34 @@ describe('Smoke detector hardware', () => {
   });
 });
 
-describe('Advertised alarm types', () => {
+describe('The alarms a sensor detects', () => {
 
-  it('reports nothing for a sensor that advertises no alarm types', () => {
+  const detector = (alarmTypes?: string[]): { featureFlags: { alarmTypes?: string[] }; type: string } =>
+    ({ featureFlags: alarmTypes ? { alarmTypes } : {}, type: 'USL-Smoke-US' });
 
-    expect(smokeAlarmCapable(undefined, SMOKE_ALARM_TYPES.smoke)).toBe(false);
-    expect(smokeAlarmCapable([], SMOKE_ALARM_TYPES.carbonMonoxide)).toBe(false);
-  });
+  it('follows the advertised alarm types of a detector when they name at least one of ours', () => {
 
-  it('reports only the alarm types that are advertised', () => {
-
-    expect(smokeAlarmCapable(['smoke'], SMOKE_ALARM_TYPES.smoke)).toBe(true);
-    expect(smokeAlarmCapable(['smoke'], SMOKE_ALARM_TYPES.carbonMonoxide)).toBe(false);
-    expect(smokeAlarmCapable([ 'smoke', 'CO' ], SMOKE_ALARM_TYPES.carbonMonoxide)).toBe(true);
-    expect(smokeAlarmCapable(['glassBreak'], SMOKE_ALARM_TYPES.smoke)).toBe(false);
-  });
-});
-
-describe('The alarms a smoke detector detects', () => {
-
-  it('follows the advertised alarm types when they name at least one of ours', () => {
-
-    expect(smokeDetectorAlarmTypes([ 'smoke', 'CO' ])).toEqual([ 'CO', 'smoke' ]);
-    expect(smokeDetectorAlarmTypes(['smoke'])).toEqual(['smoke']);
-    expect(smokeDetectorAlarmTypes([ 'glassBreak', 'CO' ])).toEqual(['CO']);
+    expect(smokeDetectorAlarmTypes(detector([ 'smoke', 'CO' ]))).toEqual([ 'CO', 'smoke' ]);
+    expect(smokeDetectorAlarmTypes(detector(['smoke']))).toEqual(['smoke']);
+    expect(smokeDetectorAlarmTypes(detector([ 'glassBreak', 'CO' ]))).toEqual(['CO']);
   });
 
   // A smoke detector must never be left with no alarm sensor because of what a controller did not say, so the model decides when the alarm types can't.
   it.each([
 
-    { alarmTypes: undefined, label: 'no alarm types at all' },
-    { alarmTypes: [], label: 'an empty list of alarm types' },
-    { alarmTypes: ['glassBreak'], label: 'only alarm types we do not know' },
-  ])('detects both smoke and carbon monoxide when the controller advertises $label', ({ alarmTypes }) => {
+    { config: { marketName: 'USL Smoke' }, label: 'no feature flags at all' },
+    { config: detector(), label: 'no alarm types' },
+    { config: detector([]), label: 'an empty list of alarm types' },
+    { config: detector(['glassBreak']), label: 'only alarm types we do not know' },
+  ])('detects both smoke and carbon monoxide on a detector whose controller advertises $label', ({ config }) => {
 
-    expect(smokeDetectorAlarmTypes(alarmTypes)).toEqual([ 'CO', 'smoke' ]);
+    expect(smokeDetectorAlarmTypes(config)).toEqual([ 'CO', 'smoke' ]);
+  });
+
+  it('detects nothing on a sensor that is not a detector, whatever it advertises', () => {
+
+    expect(smokeDetectorAlarmTypes({ featureFlags: { alarmTypes: [ 'smoke', 'CO' ] }, marketName: 'UP Sense', type: 'UFP-SENSE' })).toEqual([]);
+    expect(smokeDetectorAlarmTypes({})).toEqual([]);
   });
 });
 
