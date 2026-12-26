@@ -6,7 +6,8 @@ All notable changes to this project will be documented in this file. This projec
 
 ### Added
 
-- **USL Smoke support**: the UniFi Protect USL Smoke detector now appears in HomeKit as a smoke sensor and a carbon monoxide sensor, named after the detector with "Smoke" and "Carbon Monoxide" appended. Each sensor reports a fault when the detector does: a sensor fault, the end of the detector's life, or a smoke chamber that needs cleaning. If the detector stops reporting its status, HomeKit keeps the last state it reported rather than clearing an alarm. There is nothing to configure.
+- **USL Smoke support**: the UniFi Protect USL Smoke detector now appears in HomeKit as a smoke sensor and a carbon monoxide sensor, named after the detector with "Smoke" and "Carbon Monoxide" appended. Each sensor reports a fault when the detector does: a sensor fault, the end of the detector's life, a smoke chamber that needs cleaning, or a detector that says it is disabled or not ready. If the detector stops reporting its status, HomeKit keeps the last alarm state it reported rather than clearing an alarm, shows both sensors as faulted and inactive, and the log says so once. A detector always gets both sensors when the controller doesn't say which alarms it detects. There is nothing to configure.
+- **USL Smoke, not yet verified against a real alarm**: alarm state is read from the detector's `smokeAlarm` and `coAlarm` flags, which have been seen during self-tests only. With debug logging on, the plugin logs the detector's raw status and its alarm timestamps whenever they change; a log captured during a real alarm is welcome.
 - **MQTT**: smoke detectors publish `smoke` and `carbonmonoxide` (`true` or `false`), and `smokedetector` with the detector's full status, including self-tests and the raw smoke and carbon monoxide readings. Each has a matching `/get` topic. See the [MQTT documentation](docs/mqtt.md).
 
 ### Fixed

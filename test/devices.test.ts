@@ -437,6 +437,14 @@ describe('Smoke detector configuration', () => {
     smokeFault: accessory.getService(hap.Service.SmokeSensor)?.getCharacteristic(hap.Characteristic.StatusFault).value,
   });
 
+  // Read whether HomeKit shows each of a smoke detector's two sensors as active.
+  const active = (accessory: PlatformAccessory): unknown[] => [ hap.Service.CarbonMonoxideSensor, hap.Service.SmokeSensor ]
+    .map(service => accessory.getService(service)?.getCharacteristic(hap.Characteristic.StatusActive).value);
+
+  // The debug log entries that carry what the detector reported, as the controller sent it.
+  const rawStatusLogged = (nvr: FakeNvr): string[] =>
+    vi.mocked(nvr.platform.debug).mock.calls.map(([message]) => String(message)).filter(message => message.includes('Smoke detector status: '));
+
   it('adds a smoke sensor and a carbon monoxide sensor to a smoke detector', () => {
 
     const accessory = makeAccessory('Hallway');
@@ -468,8 +476,6 @@ describe('Smoke detector configuration', () => {
       label: 'a UP Sense that advertises the alarm sounds it listens for and reports a status block with both alarms set' },
     { config: makeSmokeDetectorConfig({ featureFlags: { alarmTypes: ['glassBreak'] }, marketName: 'USL Glass Break', type: 'USL-GlassBreak-US' }),
       label: 'another SuperLink sensor that reports a status block' },
-    { config: makeSmokeDetectorConfig({ featureFlags: {} }), label: 'a smoke detector that advertises no alarm types' },
-    { config: makeSmokeDetectorConfig({ featureFlags: undefined, smokeStatus: undefined }), label: 'a smoke detector on a controller that reports nothing about it' },
   ])('adds no smoke or carbon monoxide sensor to $label', ({ config }) => {
 
     const accessory = makeAccessory('Not A Detector');
@@ -480,6 +486,48 @@ describe('Smoke detector configuration', () => {
     expect(accessory.getService(hap.Service.SmokeSensor)).toBeUndefined();
     expect(accessory.getService(hap.Service.CarbonMonoxideSensor)).toBeUndefined();
     expect(nvr.mqttPublished.filter(([topic]) => SMOKE_TOPICS.includes(topic))).toEqual([]);
+  });
+
+  // The model alone makes a sensor a smoke detector, and a smoke detector must never be left without an alarm sensor because of what a controller did not say.
+  // When the advertised alarm types name neither of ours, both sensors are created from the model.
+  it.each([
+
+    { config: makeSmokeDetectorConfig({ featureFlags: {} }), label: 'advertises no alarm types' },
+    { config: makeSmokeDetectorConfig({ featureFlags: { alarmTypes: [] } }), label: 'advertises an empty list of alarm types' },
+    { config: makeSmokeDetectorConfig({ featureFlags: { alarmTypes: ['glassBreak'] } }), label: 'advertises only alarm types we do not know' },
+    { config: makeSmokeDetectorConfig({ alarmSettings: { isEnabled: true }, featureFlags: undefined, smokeStatus: undefined }),
+      label: 'is on a controller that reports nothing about it' },
+  ])('adds both sensors, from the model, to a smoke detector that $label', ({ config }) => {
+
+    const accessory = makeAccessory('Hallway');
+
+    new ProtectSensor(makeNvr(), config as never, accessory);
+
+    // The alarm sound sensor stands down because the detector has its own sensors.
+    expect(summarize(accessory)).toEqual([ 'Battery||Hallway', 'CarbonMonoxideSensor||Hallway Carbon Monoxide', 'SmokeSensor||Hallway Smoke' ]);
+  });
+
+  it('falls back to the alarm sound sensor when neither sensor of a detector can be added, and says so', () => {
+
+    const accessory = makeAccessory('Hallway');
+    const nvr = makeNvr();
+    const addService = accessory.addService.bind(accessory);
+
+    vi.spyOn(accessory, 'addService').mockImplementation(((service: hap.Service) => {
+
+      if([ hap.Service.CarbonMonoxideSensor.UUID, hap.Service.SmokeSensor.UUID ].includes(service.UUID)) {
+
+        throw new Error('no room');
+      }
+
+      return addService(service);
+    }) as never);
+
+    new ProtectSensor(nvr, makeSmokeDetectorConfig({ alarmSettings: { isEnabled: true } }) as never, accessory);
+
+    expect(summarize(accessory)).toEqual([ 'Battery||Hallway', 'ContactSensor|' + ProtectReservedNames.CONTACT_SENSOR_ALARM_SOUND + '|Hallway Alarm Sound' ]);
+    expect(vi.mocked(nvr.platform.log.error).mock.calls.filter(([message]) => String(message).includes('Unable to update the')).length).toBe(2);
+    expect(mqttGet(nvr, 'alarm')).toBe('false');
   });
 
   it('reports a smoke alarm when it starts and when it clears, once each', () => {
@@ -622,7 +670,7 @@ describe('Smoke detector configuration', () => {
     expect(logged(nvr, 'warn', 'The carbon monoxide sensor is reporting a fault: sensor fault.')).toBe(1);
   });
 
-  it('holds the last reported alarm and fault while the detector reports no status', async () => {
+  it('holds an active alarm while the detector reports no status, and shows the detector as inactive and faulted', async () => {
 
     const accessory = makeAccessory('Hallway');
     const nvr = makeNvr();
@@ -630,17 +678,30 @@ describe('Smoke detector configuration', () => {
       accessory);
     const publishedBefore = nvr.mqttPublished.filter(([topic]) => SMOKE_TOPICS.includes(topic)).length;
 
+    expect(active(accessory)).toEqual([ true, true ]);
+
     pushUpdate(nvr, sensor, { smokeStatus: null });
 
-    // Nothing is cleared, announced, or published on the strength of a status the detector never sent.
-    expect(read(accessory)).toEqual({ carbonMonoxide: 0, carbonMonoxideFault: 1, smoke: 1, smokeFault: 0 });
+    // The alarm is not cleared, announced as over, or published on the strength of a status the detector never sent. A detector we can't see is not a
+    // healthy one, though: both sensors are inactive and faulted.
+    expect(read(accessory)).toEqual({ carbonMonoxide: 0, carbonMonoxideFault: 1, smoke: 1, smokeFault: 1 });
+    expect(active(accessory)).toEqual([ false, false ]);
     expect(logged(nvr, 'info', 'Smoke no longer detected.')).toBe(0);
     expect(logged(nvr, 'info', 'no longer reporting a fault')).toBe(0);
     expect(nvr.mqttPublished.filter(([topic]) => SMOKE_TOPICS.includes(topic))).toHaveLength(publishedBefore);
+    expect(logged(nvr, 'warn', 'Hallway: The smoke detector is not reporting its status, and the last state it reported was a smoke alarm.')).toBe(1);
 
-    // HomeKit and MQTT reads answer with the held state rather than an all-clear.
+    // We say so once, however many updates arrive while the detector stays silent.
+    pushUpdate(nvr, sensor, { batteryStatus: { isLow: false, percentage: 99 } });
+    pushUpdate(nvr, sensor, { smokeStatus: null });
+
+    expect(logged(nvr, 'warn', 'is not reporting its status')).toBe(1);
+    expect(read(accessory).smoke).toBe(1);
+
+    // HomeKit and MQTT reads answer with the held alarm rather than an all-clear, and with the fault.
     await expect(accessory.getService(hap.Service.SmokeSensor)?.getCharacteristic(hap.Characteristic.SmokeDetected).handleGetRequest()).resolves.toBe(1);
-    await expect(accessory.getService(hap.Service.CarbonMonoxideSensor)?.getCharacteristic(hap.Characteristic.StatusFault).handleGetRequest()).resolves.toBe(1);
+    await expect(accessory.getService(hap.Service.SmokeSensor)?.getCharacteristic(hap.Characteristic.StatusFault).handleGetRequest()).resolves.toBe(1);
+    await expect(accessory.getService(hap.Service.SmokeSensor)?.getCharacteristic(hap.Characteristic.StatusActive).handleGetRequest()).resolves.toBe(false);
     expect(mqttGet(nvr, 'smoke')).toBe('true');
     expect(mqttGet(nvr, 'smokedetector')).toBe('null');
 
@@ -648,7 +709,15 @@ describe('Smoke detector configuration', () => {
     pushUpdate(nvr, sensor, { smokeStatus: makeSmokeStatus() });
 
     expect(read(accessory)).toEqual({ carbonMonoxide: 0, carbonMonoxideFault: 0, smoke: 0, smokeFault: 0 });
+    expect(active(accessory)).toEqual([ true, true ]);
     expect(logged(nvr, 'info', 'Smoke no longer detected.')).toBe(1);
+    expect(logged(nvr, 'info', 'Hallway: The smoke detector is reporting its status again.')).toBe(1);
+
+    // A second gap is announced again.
+    pushUpdate(nvr, sensor, { smokeStatus: null });
+
+    expect(logged(nvr, 'warn', 'Hallway: The smoke detector is not reporting its status. HomeKit will keep the last state it reported')).toBe(1);
+    expect(read(accessory)).toEqual({ carbonMonoxide: 0, carbonMonoxideFault: 1, smoke: 0, smokeFault: 1 });
   });
 
   it('keeps an alarm restored from the accessory cache when the detector has not reported since a restart', async () => {
@@ -661,10 +730,171 @@ describe('Smoke detector configuration', () => {
 
     new ProtectSensor(nvr, makeSmokeDetectorConfig({ smokeStatus: null }) as never, accessory);
 
-    expect(read(accessory)).toEqual({ carbonMonoxide: 0, carbonMonoxideFault: 0, smoke: 1, smokeFault: 0 });
+    expect(read(accessory)).toEqual({ carbonMonoxide: 0, carbonMonoxideFault: 1, smoke: 1, smokeFault: 1 });
+    expect(active(accessory)).toEqual([ false, false ]);
     await expect(accessory.getService(hap.Service.SmokeSensor)?.getCharacteristic(hap.Characteristic.SmokeDetected).handleGetRequest()).resolves.toBe(1);
     expect(nvr.mqttPublished.filter(([topic]) => SMOKE_TOPICS.includes(topic))).toEqual([]);
     expect(logged(nvr, 'info', 'Smoke')).toBe(0);
+    expect(logged(nvr, 'warn', 'the last state it reported was a smoke alarm')).toBe(1);
+  });
+
+  it('raises a smoke alarm from a status that says nothing about carbon monoxide, and leaves carbon monoxide as it was', () => {
+
+    const accessory = makeAccessory('Hallway');
+    const nvr = makeNvr();
+    const sensor = new ProtectSensor(nvr, makeSmokeDetectorConfig({ smokeStatus: null }) as never, accessory);
+
+    // The detector goes from reporting nothing to a status that carries the smoke alarm alone.
+    pushUpdate(nvr, sensor, { smokeStatus: { smokeAlarm: true } });
+
+    expect(read(accessory)).toEqual({ carbonMonoxide: 0, carbonMonoxideFault: 0, smoke: 1, smokeFault: 0 });
+    expect(logged(nvr, 'info', 'Hallway: Smoke detected.')).toBe(1);
+    expect(logged(nvr, 'info', 'Carbon monoxide')).toBe(0);
+    expect(publishedTo(nvr, 'smoke')).toEqual(['true']);
+    expect(publishedTo(nvr, 'carbonmonoxide')).toEqual([]);
+    expect(vi.mocked(nvr.platform.log.error)).not.toHaveBeenCalled();
+
+    // A later status that says nothing about smoke doesn't clear the smoke alarm, and the carbon monoxide alarm it does carry is raised.
+    pushUpdate(nvr, sensor, { smokeStatus: { coAlarm: true } });
+
+    expect(read(accessory)).toEqual({ carbonMonoxide: 1, carbonMonoxideFault: 0, smoke: 1, smokeFault: 0 });
+    expect(logged(nvr, 'info', 'Smoke no longer detected.')).toBe(0);
+    expect(mqttGet(nvr, 'smoke')).toBe('true');
+
+    // Only a status that says the smoke alarm is over ends it.
+    pushUpdate(nvr, sensor, { smokeStatus: { coAlarm: true, smokeAlarm: false } });
+
+    expect(read(accessory)).toEqual({ carbonMonoxide: 1, carbonMonoxideFault: 0, smoke: 0, smokeFault: 0 });
+    expect(logged(nvr, 'info', 'Smoke no longer detected.')).toBe(1);
+  });
+
+  it('starts up on a status that carries only one alarm', () => {
+
+    const accessory = makeAccessory('Hallway');
+    const nvr = makeNvr();
+
+    new ProtectSensor(nvr, makeSmokeDetectorConfig({ smokeStatus: { smokeAlarm: true } }) as never, accessory);
+
+    expect(read(accessory)).toEqual({ carbonMonoxide: 0, carbonMonoxideFault: 0, smoke: 1, smokeFault: 0 });
+    expect(logged(nvr, 'info', 'self-test')).toBe(0);
+    expect(vi.mocked(nvr.platform.log.error)).not.toHaveBeenCalled();
+  });
+
+  it('does not treat an alarm flag that is not a boolean as a reading', () => {
+
+    const accessory = makeAccessory('Hallway');
+    const nvr = makeNvr();
+    const sensor = new ProtectSensor(nvr, makeSmokeDetectorConfig({ smokeStatus: makeSmokeStatus({ smokeAlarm: true }) }) as never, accessory);
+
+    pushUpdate(nvr, sensor, { smokeStatus: makeSmokeStatus({ coAlarm: 'yes', smokeAlarm: null }) });
+
+    expect(read(accessory)).toEqual({ carbonMonoxide: 0, carbonMonoxideFault: 0, smoke: 1, smokeFault: 0 });
+  });
+
+  it('still raises a smoke alarm when updating the carbon monoxide sensor fails', () => {
+
+    const accessory = makeAccessory('Hallway');
+    const nvr = makeNvr();
+    const sensor = new ProtectSensor(nvr, makeSmokeDetectorConfig() as never, accessory);
+    const carbonMonoxide = accessory.getService(hap.Service.CarbonMonoxideSensor) as hap.Service;
+
+    // The carbon monoxide sensor is updated first, so a failure there is the one that could keep the smoke alarm from HomeKit.
+    vi.spyOn(carbonMonoxide, 'updateCharacteristic').mockImplementation(() => {
+
+      throw new Error('broken');
+    });
+
+    pushUpdate(nvr, sensor, { smokeStatus: makeSmokeStatus({ coAlarm: true, smokeAlarm: true }) });
+
+    expect(read(accessory).smoke).toBe(1);
+    expect(publishedTo(nvr, 'smoke').at(-1)).toBe('true');
+    expect(logged(nvr, 'info', 'Hallway: Smoke detected.')).toBe(1);
+    expect(vi.mocked(nvr.platform.log.error).mock.calls.filter(([message]) => String(message).includes('Unable to update the carbon monoxide sensor'))
+      .length).toBe(1);
+
+    // Both sensors are still the detector's sensors, so nothing else about the accessory changes.
+    expect(summarize(accessory)).toEqual([ 'Battery||Hallway', 'CarbonMonoxideSensor||Hallway Carbon Monoxide', 'SmokeSensor||Hallway Smoke' ]);
+  });
+
+  it.each([
+
+    { flags: { enabled: false }, label: 'disabled', reason: 'disabled' },
+    { flags: { ready: false }, label: 'not ready', reason: 'not ready' },
+  ])('faults both sensors of a detector that reports it is $label', ({ flags, reason }) => {
+
+    const accessory = makeAccessory('Hallway');
+    const nvr = makeNvr();
+    const sensor = new ProtectSensor(nvr, makeSmokeDetectorConfig() as never, accessory);
+
+    pushUpdate(nvr, sensor, { smokeStatus: makeSmokeStatus(flags) });
+
+    expect(read(accessory)).toEqual({ carbonMonoxide: 0, carbonMonoxideFault: 1, smoke: 0, smokeFault: 1 });
+    expect(logged(nvr, 'warn', 'Hallway: The smoke sensor is reporting a fault: ' + reason + '.')).toBe(1);
+    expect(logged(nvr, 'warn', 'Hallway: The carbon monoxide sensor is reporting a fault: ' + reason + '.')).toBe(1);
+
+    pushUpdate(nvr, sensor, { smokeStatus: makeSmokeStatus() });
+
+    expect(read(accessory)).toEqual({ carbonMonoxide: 0, carbonMonoxideFault: 0, smoke: 0, smokeFault: 0 });
+  });
+
+  // We don't yet know what a detector sends during a real alarm, so we log what it reports, as sent, for a capture to settle it.
+  it('logs the raw status and the alarm timestamps at debug level, only when they change', () => {
+
+    const nvr = makeNvr();
+    const sensor = new ProtectSensor(nvr, makeSmokeDetectorConfig({ smokeStatus: makeSmokeStatus({ someFutureMember: 7 }) }) as never,
+      makeAccessory('Hallway'));
+
+    expect(rawStatusLogged(nvr)).toHaveLength(1);
+    expect(JSON.parse(rawStatusLogged(nvr)[0]?.split('Smoke detector status: ')[1] ?? '')).toEqual({ coAlarmTriggeredAt: null, smokeAlarmTriggeredAt: null,
+      smokeStatus: makeSmokeStatus({ someFutureMember: 7 }) });
+
+    // An update that changes nothing the detector reports logs nothing more.
+    pushUpdate(nvr, sensor, { batteryStatus: { isLow: false, percentage: 99 } });
+
+    expect(rawStatusLogged(nvr)).toHaveLength(1);
+
+    // A timestamp that changes on its own is logged, even though it doesn't change the alarm state we show.
+    pushUpdate(nvr, sensor, { smokeAlarmTriggeredAt: 1234 });
+
+    expect(rawStatusLogged(nvr)).toHaveLength(2);
+    expect(rawStatusLogged(nvr)[1]).toContain('"smokeAlarmTriggeredAt":1234');
+
+    pushUpdate(nvr, sensor, { smokeStatus: null });
+
+    expect(rawStatusLogged(nvr)).toHaveLength(3);
+    expect(rawStatusLogged(nvr)[2]).toContain('"smokeStatus":null');
+  });
+
+  it('logs no raw status for a sensor that is not a smoke detector', () => {
+
+    const nvr = makeNvr();
+
+    new ProtectSensor(nvr, { ...makeSensorConfig(), smokeStatus: makeSmokeStatus() } as never, makeAccessory('Front Door'));
+
+    expect(rawStatusLogged(nvr)).toEqual([]);
+  });
+
+  it('does not build the full detector status when MQTT is off', () => {
+
+    const accessory = makeAccessory('Hallway');
+    const nvr = makeNvr();
+
+    (nvr as { mqtt: unknown }).mqtt = null;
+
+    const stringify = vi.spyOn(JSON, 'stringify');
+
+    try {
+
+      new ProtectSensor(nvr, makeSmokeDetectorConfig({ smokeStatus: makeSmokeStatus({ smokeAlarm: true }) }) as never, accessory);
+
+      // The full status is the only thing we serialize that carries wasMounted as a member of its own.
+      expect(stringify.mock.calls.filter(([value]) => Object.hasOwn(value as object, 'wasMounted'))).toEqual([]);
+    } finally {
+
+      stringify.mockRestore();
+    }
+
+    expect(read(accessory).smoke).toBe(1);
   });
 
   it('removes a sensor when the detector stops advertising its alarm type', () => {
@@ -796,6 +1026,29 @@ describe('Smoke detector configuration', () => {
     new ProtectSensor(makeNvr(), makeSmokeDetectorConfig({ alarmSettings: { isEnabled: true } }) as never, accessory);
 
     expect(summarize(accessory)).toEqual([ 'Battery||Hallway', 'CarbonMonoxideSensor||Hallway Carbon Monoxide', 'SmokeSensor||Hallway Smoke' ]);
+  });
+
+  it('says nothing about alarm sounds, and registers no alarm topic, on a smoke detector without an alarm sound sensor', () => {
+
+    const nvr = makeNvr();
+    const sensor = new ProtectSensor(nvr, makeSmokeDetectorConfig({ alarmSettings: { isEnabled: true } }) as never, makeAccessory('Hallway'));
+
+    pushUpdate(nvr, sensor, { alarmTriggeredAt: 1 });
+    pushUpdate(nvr, sensor, { alarmTriggeredAt: null });
+
+    expect(logged(nvr, 'info', 'Alarm ')).toBe(0);
+    expect(publishedTo(nvr, 'alarm')).toEqual([]);
+    expect(mqttGet(nvr, 'alarm')).toBeUndefined();
+    expect(mqttGet(nvr, 'smoke')).toBe('false');
+  });
+
+  it('still registers the alarm topic on a sensor that is not a smoke detector', () => {
+
+    const nvr = makeNvr();
+
+    new ProtectSensor(nvr, { ...makeSensorConfig(), alarmSettings: { isEnabled: false } } as never, makeAccessory('Front Door'));
+
+    expect(mqttGet(nvr, 'alarm')).toBe('false');
   });
 });
 
