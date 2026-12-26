@@ -8,7 +8,6 @@ import type { DeepPartial, ProtectEventPacket, ProtectSensorConfig, ProtectSenso
 import { SMOKE_ALARM_TYPES, type SmokeAlarmType, type SmokeFaultReason, carbonMonoxideDetected, carbonMonoxideFaultReasons, smokeAlarmCapable,
   smokeDetected, smokeDetectorHardware, smokeFaultReasons } from './protect-sensor-smoke.js';
 import { HOMEKIT_AMBIENT_LIGHT_MINIMUM } from '../settings.js';
-import type { Nullable } from '../lib/index.js';
 import type { ProtectAccessoryContext } from './protect-accessory-context.js';
 import { ProtectDevice } from './protect-device.js';
 import type { ProtectNvr } from '../protect-nvr.js';
@@ -466,8 +465,8 @@ export class ProtectSensor extends ProtectDevice {
         }
 
         // Inform the user when the faults being reported change. We compare the reasons rather than whether there is a fault at all, so that a detector that
-        // develops a second fault says so.
-        if(last ? (faults !== last.faults) : (reasons.length > 0)) {
+        // develops a second fault says so. On our first reading, we only do so if there is a fault.
+        if(faults !== (last?.faults ?? '')) {
 
           if(reasons.length) {
 
@@ -513,12 +512,7 @@ export class ProtectSensor extends ProtectDevice {
       this.lastSmokeTesting = status.testing;
 
       // Publish the full status of the detector.
-      const detectorStatus = this.smokeDetectorStatus;
-
-      if(detectorStatus !== null) {
-
-        this.publish('smokedetector', detectorStatus);
-      }
+      this.publish('smokedetector', this.smokeDetectorJson(status));
     }
 
     return enabled;
@@ -581,22 +575,16 @@ export class ProtectSensor extends ProtectDevice {
 
     const value = this.alarmDetected;
 
-    if(value === this.lastAlarm) {
-
-      return;
-    }
-
-    const isFirstReading = this.lastAlarm === undefined;
+    // Before our first reading, we treat the alarm as quiet: we only inform the user if an alarm is already sounding. Otherwise every sensor would report an
+    // alarm ending that never started.
+    const previous = this.lastAlarm ?? false;
 
     this.lastAlarm = value;
 
-    // On our first reading, we only inform the user if an alarm is already sounding. Otherwise every sensor would report an alarm ending that never started.
-    if(isFirstReading && !value) {
+    if(value !== previous) {
 
-      return;
+      this.log.info('Alarm %sdetected.', value ? '' : 'no longer ');
     }
-
-    this.log.info('Alarm %sdetected.', value ? '' : 'no longer ');
   }
 
   // Get the current ambient light information.
@@ -663,27 +651,23 @@ export class ProtectSensor extends ProtectDevice {
     return smokeAlarmCapable(alarmTypes, alarm.alarmType);
   }
 
-  // Get the current alarm state for one of the sensors of a smoke detector. When the detector isn't reporting its status, we answer with the state that HomeKit
-  // already has rather than an all-clear that the detector never sent. That includes the state restored from the accessory cache after a restart.
+  // Get the current alarm state for one of the sensors of a smoke detector.
   private smokeAlarmState(alarm: SmokeAlarmDefinition): boolean {
 
-    if(!this.smokeAlarmEnabled(alarm)) {
-
-      return false;
-    }
-
-    if(this.ufp.smokeStatus) {
-
-      return alarm.detected(this.ufp.smokeStatus);
-    }
-
-    return !!this.accessory.getService(alarm.serviceType(this.hap))?.getCharacteristic(alarm.characteristic(this.hap)).value;
+    return this.smokeState(alarm, alarm.characteristic(this.hap), alarm.detected);
   }
 
-  // Get the current fault state for one of the sensors of a smoke detector. As with the alarm state, we answer with what HomeKit already has when the detector
-  // isn't reporting its status.
+  // Get the current fault state for one of the sensors of a smoke detector.
   private smokeFaultState(alarm: SmokeAlarmDefinition): boolean {
 
+    return this.smokeState(alarm, this.hap.Characteristic.StatusFault, status => alarm.faultReasons(status).length > 0);
+  }
+
+  // Read a state of one of the sensors of a smoke detector. When the detector isn't reporting its status, we answer with the state that HomeKit already has
+  // rather than an all-clear that the detector never sent. That includes the state restored from the accessory cache after a restart.
+  private smokeState(alarm: SmokeAlarmDefinition, characteristic: WithUUID<new () => Characteristic>, read: (status: ProtectSensorSmokeStatus) => boolean):
+  boolean {
+
     if(!this.smokeAlarmEnabled(alarm)) {
 
       return false;
@@ -691,22 +675,15 @@ export class ProtectSensor extends ProtectDevice {
 
     if(this.ufp.smokeStatus) {
 
-      return alarm.faultReasons(this.ufp.smokeStatus).length > 0;
+      return read(this.ufp.smokeStatus);
     }
 
-    return !!this.accessory.getService(alarm.serviceType(this.hap))?.getCharacteristic(this.hap.Characteristic.StatusFault).value;
+    return !!this.accessory.getService(alarm.serviceType(this.hap))?.getCharacteristic(characteristic).value;
   }
 
-  // Get the full status of a smoke detector as JSON, or null if this isn't a smoke detector or it isn't reporting its status. We build this member by member
-  // rather than passing along whatever the controller sends, so that the topic carries exactly what we document.
-  private get smokeDetectorStatus(): Nullable<string> {
-
-    const status = this.ufp.smokeStatus;
-
-    if(!status || !SMOKE_ALARMS.some(alarm => this.smokeAlarmEnabled(alarm))) {
-
-      return null;
-    }
+  // Get the full status of a smoke detector as JSON. We build this member by member rather than passing along whatever the controller sends, so that the
+  // topic carries exactly what we document.
+  private smokeDetectorJson(status: ProtectSensorSmokeStatus): string {
 
     return JSON.stringify({
 
@@ -758,7 +735,13 @@ export class ProtectSensor extends ProtectDevice {
         this.subscribeGet(alarm.mqtt, alarm.label + ' detected', () => this.smokeAlarmState(alarm).toString());
       }
 
-      this.subscribeGet('smokedetector', 'smoke detector', () => this.smokeDetectorStatus ?? 'null');
+      // We answer null if the detector isn't reporting its status, or has neither of its sensors.
+      this.subscribeGet('smokedetector', 'smoke detector', () => {
+
+        const status = this.ufp.smokeStatus;
+
+        return (status && SMOKE_ALARMS.some(alarm => this.smokeAlarmEnabled(alarm))) ? this.smokeDetectorJson(status) : 'null';
+      });
     }
   }
 
