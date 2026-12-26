@@ -48,6 +48,26 @@ Everything not listed here is a faithful port. The deviations, all behavior-neut
   `'No active livestream session.'` error; only the next `start()` clears the cache. Documented by `test/livestream-protocol.test.ts`.
 - **Added** (not in upstream): the `verifyTls` constructor option enabling strict TLS certificate validation across the API connection, events WebSocket, and
   livestream WebSocket.
+- **Added** (newer than the 4.29.0 baseline): the smoke detector members of the sensor JSON, taken from `unifi-protect` 5.4.2 -
+  `ProtectSensorSmokeStatusInterface`, and on `ProtectSensorConfigInterface` the `smokeStatus`, `featureFlags.alarmTypes`, `smokeAlarmTriggeredAt`,
+  `coAlarmTriggeredAt`, `alarmSilencedAt` and `troubleSilencedAt` members. They are declared optional here, where upstream declares them required, so that
+  nothing depends on a controller reporting them.
+
+### `src/devices/protect-sensor-smoke.ts` (from homebridge-unifi-protect `src/devices/smoke-policy.ts`)
+
+The smoke detector policy follows upstream's. The deviations all change behavior, and all err on the side of raising an alarm or a fault:
+
+- **Alarm types**: upstream creates a smoke or carbon monoxide sensor only for an alarm type listed in `featureFlags.alarmTypes`, so a detector on a
+  controller that omits or empties the list gets neither. Here `smokeDetectorAlarmTypes()` falls back to both sensors, from the model, whenever the list names
+  neither `smoke` nor `CO`. The alarm sound contact sensor of a detector is only removed once one of those sensors exists.
+- **Alarm flags**: upstream returns `smokeStatus.smokeAlarm` and `coAlarm` as they are. Here `smokeDetected()` and `carbonMonoxideDetected()` answer
+  `undefined` ("no reading") for a flag that is missing or not a boolean, and the sensor keeps its last state for that alarm. Fault flags count only when
+  they are `true`.
+- **Faults**: upstream faults a sensor for `smokeSensorFault`, `coSensorFault`, `endOfLife` and `cleanSmokeSensor`. Here `enabled: false` and `ready: false`
+  also fault both sensors (`disabled`, `notReady`), and both sensors are shown as faulted and inactive while the detector reports no status block.
+- **Open question, shared with upstream**: alarm state is read from the `smokeAlarm` and `coAlarm` flags alone. `smokeAlarmTriggeredAt` and
+  `coAlarmTriggeredAt` are not consulted, because nobody has captured what a detector sends during a real alarm. The sensor logs the raw status block and
+  both timestamps at debug level whenever they change so that a capture can settle it.
 
 ### `src/lib/ffmpeg/` (from homebridge-plugin-utils 1.35.0)
 
